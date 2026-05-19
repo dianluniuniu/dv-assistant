@@ -1,0 +1,129 @@
+# Design Verification Analysis: Counter Module
+
+## 1. CORNER CASES
+
+### A. Reset Behavior
+1. **Asynchronous reset assertion during active counting**
+   - Reset asserted while `en=1` and counter is incrementing
+   - Verify count immediately goes to 8'h00 regardless of clock edge
+   - Reset pulse width: minimum (1ns), typical, extended duration
+
+2. **Reset de-assertion timing**
+   - Reset de-asserted very close to positive clock edge (setup/hold violations)
+   - Reset de-asserted between clock edges
+   - Metastability scenarios when rst_n released near clk edge
+
+3. **Multiple reset pulses**
+   - Rapid assertion/de-assertion of reset (glitchy reset)
+   - Reset during overflow condition (count = 8'hFF)
+
+### B. Boundary Values
+4. **Counter roll-over (Overflow)**
+   - Count from 8'hFE → 8'hFF → 8'h00 with `en=1`
+   - Verify proper wrap-around behavior (should wrap to 0)
+   - Continuous operation through multiple overflow cycles
+
+5. **Initial state after reset**
+   - First increment: 8'h00 → 8'h01 when `en=1`
+   - Verify count stays at 8'h00 when `en=0` after reset
+
+6. **Maximum count hold**
+   - Counter at 8'hFF with `en=0` - verify it holds
+   - Counter at 8'hFF with toggling enable signal
+
+### C. Enable Signal Transitions
+7. **Enable stability during count**
+   - Enable toggling every clock cycle (en: 1→0→1→0)
+   - Enable asserted for only 1 clock cycle, then disabled
+   - Enable disabled for extended periods, then re-enabled
+
+8. **Enable transition timing**
+   - Enable changes very close to clock edge (setup time violation scenarios)
+   - Enable glitches (short pulses < clock period)
+   - Enable metastability if sourced from async domain
+
+9. **Enable at boundary conditions**
+   - `en` transitions from 0→1 exactly when count=8'hFF
+   - `en` transitions from 1→0 exactly when count=8'hFF
+
+### D. Clock-Related Corner Cases
+10. **Clock frequency variations**
+    - Very high frequency operation (minimum period)
+    - Very low frequency operation (verify no async issues)
+    - Clock stretching scenarios
+
+11. **Clock edge alignment**
+    - All inputs (en, rst_n) changing simultaneously with clk edge
+    - Verify proper synchronous behavior vs async reset priority
+
+### E. Signal Combinations
+12. **Simultaneous input changes**
+    - `rst_n=0` and `en=1` simultaneously → reset should dominate
+    - Reset de-assertion (`rst_n: 0→1`) while `en=1`
+    - Reset de-assertion at count overflow point
+
+13. **Power-on conditions**
+    - Verify X/Z propagation doesn't cause issues
+    - Initial state with undefined inputs before first reset
+
+---
+
+## 2. HIGH RISK ITEMS (Prioritized)
+
+### **PRIORITY 1 (Critical - Must Verify)**
+
+| # | Scenario | Risk Rationale | Verification Strategy |
+|---|----------|----------------|----------------------|
+| 1 | **Overflow wrap-around (8'hFF → 8'h00)** | **High silicon risk**: No explicit overflow handling. Counter will silently wrap. If downstream logic expects saturation or flag, system failure occurs. Arithmetic overflow in 8-bit space is guaranteed. | - Continuous run for >256 cycles with en=1<br>- Assertions: `count==8'hFF && en |=> count==8'h00`<br>- Cover: Multiple wrap-around events<br>- Check downstream logic behavior |
+| 2 | **Async reset timing vs clock edge** | **Metastability/race condition risk**: Reset de-assertion near clock edge can cause metastability in count register. CDC (Clock Domain Crossing) issue if rst_n from different domain. Recovery/removal violations possible. | - STA (Static Timing Analysis) checks<br>- Vary reset de-assertion time relative to clk edge (0°, 45°, 90°, etc.)<br>- Formal verification for reset stability<br>- Check X-propagation in simulation |
+| 3 | **Reset precedence during en=1** | **Functional correctness**: If reset logic fails to dominate, counter may increment instead of clearing. Critical for system initialization. | - Directed test: assert rst_n=0 with en=1 at all count values<br>- Assertion: `!rst_n |-> count==8'h00`<br>- Verify in same cycle, not next |
+
+### **PRIORITY 2 (Important - Likely Issues)**
+
+| # | Scenario | Risk Rationale | Verification Strategy |
+|---|----------|----------------|----------------------|
+| 4 | **Enable signal metastability** | **Design assumption risk**: No synchronization on 'en' signal. If en comes from async source, metastability can cause unpredictable increment behavior or missed counts. | - Cross-domain assertion checks if en is async<br>- Force X on en and verify no X-propagation<br>- Recommend 2-FF synchronizer if async |
+| 5 | **Glitchy enable signal** | **Count integrity**: Short glitches on en (< setup time) may cause incorrect counting or be missed entirely depending on timing. No digital filtering present. | - Apply sub-cycle enable pulses<br>- Verify count doesn't increment on glitches<br>- Check setup/hold margins in STA |
+| 6 | **Extended disable period then re-enable** | **State retention risk**: While low-risk for this simple design, verify no state corruption during long idle periods. Important for gate-level with potential timing issues. | - Disable for 1000+ cycles, re-enable, verify correct continuation<br>- Gate-level simulation for leakage effects |
+
+### **PRIORITY 3 (Lower Risk - Good Practice)**
+
+| # | Scenario | Risk Rationale | Verification Strategy |
+|---|----------|----------------|----------------------|
+| 7 | **Clock frequency extremes** | **Process corner risk**: At very high frequencies, setup/hold violations possible. At very low frequencies, unlikely issues but good for coverage. | - Run at Fmax+20% in simulation<br>- Run at Fmin-20%<br>- Multi-corner STA |
+| 8 | **Simultaneous input transitions** | **Timing margin verification**: Multiple inputs changing at same clock edge stress timing paths but async reset should handle correctly per HDL semantics. | - Constrained-random testing with all inputs toggling<br>- Formal tool to explore all combinations |
+| 9 | **Power-on initialization** | **Simulation artifact**: X-propagation in RTL simulation. Real silicon defaults to 0 or 1, but good practice to verify. | - Initial block checks<br>- X-propagation assertions<br>- Verify reset asserted at startup |
+
+---
+
+## 3. ADDITIONAL RECOMMENDATIONS
+
+### **Potential Design Issues Identified:**
+1. **No overflow indication** - Consider adding a flag/interrupt for 8'hFF→8'h00 transition
+2. **No enable synchronizer** - If 'en' is async, add 2-FF synchronizer
+3. **No load/preset capability** - Limited functionality for verification/debug
+4. **No saturation mode** - Some applications need count to stick at 8'hFF
+
+### **Suggested Assertions (SVA):**
+```systemverilog
+// Reset behavior
+ast_reset: assert property (@(posedge clk) !rst_n |-> count == 8'h00);
+
+// Increment when enabled
+ast_increment: assert property (@(posedge clk) disable iff (!rst_n) 
+    en && count < 8'hFF |=> count == $past(count) + 1);
+
+// Hold when disabled
+ast_hold: assert property (@(posedge clk) disable iff (!rst_n)
+    !en |=> count == $past(count));
+
+// Overflow wrap
+ast_overflow: assert property (@(posedge clk) disable iff (!rst_n)
+    en && count == 8'hFF |=> count == 8'h00);
+
+// Cover overflow occurrence
+cov_overflow: cover property (@(posedge clk) 
+    count == 8'hFF ##1 count == 8'h00);
+```
+
+This analysis provides comprehensive verification guidance for this seemingly simple but nuanced counter design.
